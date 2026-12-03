@@ -18,10 +18,14 @@ TMP_ENV="$(mktemp)"
 trap 'rm -f "$TMP_ENV"' EXIT
 chmod 600 "$TMP_ENV"
 EODHD_TOKEN_VALUE="$(gcloud secrets versions access latest --secret=eodhd-api-token --project="$PROJECT_ID")"
+EODHD_WS_TOKEN_VALUE="$(gcloud secrets versions access latest --secret=eodhd-ws-token --project="$PROJECT_ID" 2>/dev/null || true)"
 REDIS_PASSWORD_VALUE="$(gcloud secrets versions access latest --secret=redis-password --project="$PROJECT_ID")"
 if [ -z "$EODHD_TOKEN_VALUE" ]; then
   echo "ERROR: eodhd-api-token secret returned empty; aborting." >&2
   exit 1
+fi
+if [ -z "$EODHD_WS_TOKEN_VALUE" ]; then
+  EODHD_WS_TOKEN_VALUE="$EODHD_TOKEN_VALUE"
 fi
 if [ -z "$REDIS_PASSWORD_VALUE" ]; then
   echo "ERROR: redis-password secret returned empty; aborting." >&2
@@ -29,6 +33,7 @@ if [ -z "$REDIS_PASSWORD_VALUE" ]; then
 fi
 {
   printf 'EODHD_API_TOKEN=%s\n' "$EODHD_TOKEN_VALUE"
+  printf 'EODHD_WS_TOKEN=%s\n' "$EODHD_WS_TOKEN_VALUE"
   printf 'REDIS_PASSWORD=%s\n' "$REDIS_PASSWORD_VALUE"
   printf 'REDIS_HOST=127.0.0.1\n'
   printf 'REDIS_PORT=6379\n'

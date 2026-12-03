@@ -53,6 +53,7 @@ class Subscriber:
         self.closed = False
         self.last_recv_at = time.monotonic()
         self.last_sent_at = time.monotonic()
+        self.last_activity_at = time.monotonic()
         self._tokens = float(config.MAX_CONTROL_MESSAGES_PER_SECOND)
         self._token_ts = time.monotonic()
 
@@ -91,6 +92,8 @@ class Subscriber:
                 timeout=config.WS_SEND_TIMEOUT_SECONDS,
             )
             self.last_sent_at = time.monotonic()
+            if message.get("type") != "ping":
+                self.last_activity_at = self.last_sent_at
         except Exception:
             self.closed = True
             try:
@@ -113,7 +116,7 @@ class Subscriber:
                 return
             if time.monotonic() - self.last_sent_at >= IDLE_PING_AFTER_S:
                 await self._send({"type": "ping"})
-            idle_since = max(self.last_recv_at, self.last_sent_at)
+            idle_since = max(self.last_recv_at, self.last_activity_at)
             if time.monotonic() - idle_since >= IDLE_TIMEOUT_S:
                 self.closed = True
                 try:

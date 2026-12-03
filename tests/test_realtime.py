@@ -1130,16 +1130,24 @@ def test_touch_connections_marks_activity(monkeypatch):
 
     written = {}
 
+    added = {}
+
     class FakePipe:
         def __init__(self):
             self.ops = []
+            self.sadds = []
 
         def hset(self, name, key=None, value=None, mapping=None):
             self.ops.append((name, key, value))
 
+        def sadd(self, name, *values):
+            self.sadds.append((name, values))
+
         async def execute(self):
             for name, key, value in self.ops:
                 written.setdefault(name, {})[key] = value
+            for name, values in self.sadds:
+                added.setdefault(name, set()).update(values)
             return []
 
         async def __aenter__(self):
@@ -1158,6 +1166,9 @@ def test_touch_connections_marks_activity(monkeypatch):
 
     assert analytics.config.connection_key("conn-1", "metadata") in written
     assert analytics.config.connection_key("conn-2", "metadata") in written
+    assert added[analytics.config.CONNECTIONS_SET_KEY] == {"conn-1", "conn-2"}
+    assert added[analytics.config.CLIENTS_SET_KEY] == {"c1"}
+    assert added[analytics.config.client_key("c1", "connections")] == {"conn-1", "conn-2"}
 
 
 def test_janitor_calls_reaper(monkeypatch):
@@ -1559,3 +1570,123 @@ def test_control_loop_want_extends_wanted(monkeypatch):
     before = time.time()
     run(conn._apply_control({"op": "want", "symbols": ["AAPL.US"], "ttl": 120}))
     assert conn._wanted["AAPL.US"] >= before + 110
+
+
+def test_reconcile_demotes_rejected_symbols_to_fallback(monkeypatch):
+    marked = {}
+    states = []
+
+    async def fake_mark(symbols, ttl):
+        marked["symbols"] = list(symbols)
+
+    async def fake_state(sym, state, removal_at=None):
+        states.append((sym, state))
+
+    async def fake_refresh(syms):
+        pass
+
+    monkeypatch.setattr(worker.redis_client, "mark_fallback", fake_mark)
+    monkeypatch.setattr(worker.analytics, "set_instrument_state", fake_state)
+    monkeypatch.setattr(worker.analytics, "refresh_fallback_priority", fake_refresh)
+
+    async def scenario():
+        conn = worker.MarketConnection("us", worker.SubscriptionBudget(limit=10))
+        conn._ws = FakeWs()
+        await conn._budget.reserve(1)
+        conn._subscribed = {"AAPL"}
+        conn._pending_add = ["AAPL"]
+        conn._limit_hit = True
+        await conn._reconcile()
+        return conn
+
+    conn = run(scenario())
+    assert conn._subscribed == set()
+    assert conn._budget.used == 0
+    assert marked["symbols"] == ["AAPL.US"]
+    assert ("AAPL.US", "FALLBACK") in states
+    assert "AAPL" in conn._deferred
+    assert conn._ws is not None
+
+
+def test_reconcile_skips_deferred_symbols(monkeypatch):
+    async def fake_mark(symbols, ttl):
+        pass
+
+    async def fake_state(sym, state, removal_at=None):
+        pass
+
+    monkeypatch.setattr(worker.redis_client, "mark_fallback", fake_mark)
+    monkeypatch.setattr(worker.analytics, "set_instrument_state", fake_state)
+
+    async def scenario():
+        conn = worker.MarketConnection("us", worker.SubscriptionBudget(limit=10))
+        conn._ws = FakeWs()
+        conn._wanted = {"AAPL.US": time.time() + 300}
+        conn._deferred = {"AAPL": time.time() + 300}
+        await conn._reconcile()
+        return conn
+
+    conn = run(scenario())
+    assert conn._subscribed == set()
+    assert not any("AAPL" in frame for frame in conn._ws.sent)
+
+
+def test_reconcile_caps_retained_symbols(monkeypatch):
+    unsubscribed = []
+
+    async def fake_state(sym, state, removal_at=None):
+        pass
+
+    async def fake_clear_state(sym):
+        pass
+
+    async def fake_clear(symbols):
+        pass
+
+    async def scenario():
+        conn = worker.MarketConnection("us", worker.SubscriptionBudget(limit=10))
+        conn._ws = FakeWs()
+        await conn._budget.reserve(3)
+        now = time.time()
+        conn._retained = {
+            "AAA.US": now + 100,
+            "BBB.US": now + 200,
+            "CCC.US": now + 300,
+        }
+        conn._subscribed = {"AAA", "BBB", "CCC"}
+
+        async def fake_send(ws, action, symbols):
+            if action == "unsubscribe":
+                unsubscribed.extend(symbols)
+            return True
+
+        conn._send = fake_send
+        monkeypatch.setattr(config, "WS_MAX_RETAINED_PER_MARKET", 2)
+        await conn._reconcile()
+        return conn
+
+    monkeypatch.setattr(worker.analytics, "set_instrument_state", fake_state)
+    monkeypatch.setattr(worker.analytics, "clear_instrument_state", fake_clear_state)
+    monkeypatch.setattr(worker.redis_client, "clear_fallback", fake_clear)
+
+    conn = run(scenario())
+    assert len(conn._retained) == 2
+    assert "AAA.US" not in conn._retained
+    assert unsubscribed == ["AAA"]
+
+
+def test_pings_do_not_count_as_activity_for_idle_timeout():
+    sub = hub.Subscriber(FakeClientWs())
+    stale = time.monotonic() - (hub.IDLE_TIMEOUT_S + 60)
+    sub.last_recv_at = stale
+    sub.last_activity_at = stale
+    sub.last_sent_at = time.monotonic() - (hub.IDLE_PING_AFTER_S + 1)
+
+    async def scenario():
+        try:
+            await asyncio.wait_for(sub.sender(), timeout=1.0)
+        except asyncio.TimeoutError:
+            pass
+        return sub.closed
+
+    assert run(scenario()) is True

@@ -114,6 +114,9 @@ class MarketConnection:
         self._store_failures = 0
         self._stated_live: set[str] = set()
         self._fallback: set[str] = set()
+        self._pending_add: list[str] = []
+        self._limit_hit = False
+        self._deferred: dict[str, float] = {}
 
     async def run(self) -> None:
         control = asyncio.create_task(self._control_loop())
@@ -217,7 +220,10 @@ class MarketConnection:
             except (TypeError, ValueError):
                 continue
             if "status_code" in msg:
-                logger.info("upstream status: %s", msg.get("message"))
+                message = str(msg.get("message") or "")
+                logger.info("upstream status: %s", message)
+                if "limit" in message.lower():
+                    self._limit_hit = True
                 continue
             symbol = msg.get("s")
             if not symbol:
@@ -337,8 +343,46 @@ class MarketConnection:
         if ws is None:
             return
         now = time.time()
+
+        if self._limit_hit:
+            self._limit_hit = False
+            rejected = [s for s in self._pending_add if s in self._subscribed]
+            self._pending_add = []
+            if rejected:
+                canon_rejected = [
+                    config.to_canonical_symbol(s, self.market) for s in rejected
+                ]
+                cooldown = now + config.WS_DEFER_SECONDS
+                self._subscribed.difference_update(rejected)
+                await self._budget.release(len(rejected))
+                await self._send(ws, "unsubscribe", rejected)
+                await redis_client.mark_fallback(
+                    canon_rejected, ttl=config.RETENTION_SECONDS
+                )
+                for symbol in canon_rejected:
+                    await analytics.set_instrument_state(symbol, "FALLBACK")
+                    self._deferred[config.to_upstream_symbol(symbol)] = cooldown
+                self._fallback.update(canon_rejected)
+                await analytics.refresh_fallback_priority(canon_rejected)
+                self._stated_live.difference_update(canon_rejected)
+                logger.warning(
+                    "%s: upstream rejected %d symbols at the connection limit; "
+                    "serving them from REST fallback for %ds",
+                    self.market,
+                    len(rejected),
+                    config.WS_DEFER_SECONDS,
+                )
+
+        for sym in list(self._deferred):
+            if self._deferred[sym] <= now:
+                del self._deferred[sym]
+
         active = self._active()
-        active_upstream = {config.to_upstream_symbol(sym) for sym in active}
+        active_upstream = {
+            config.to_upstream_symbol(sym)
+            for sym in active
+            if config.to_upstream_symbol(sym) not in self._deferred
+        }
 
         wanted_add = sorted(active_upstream - self._subscribed)
         if wanted_add:
@@ -347,6 +391,7 @@ class MarketConnection:
             sent = await self._send(ws, "subscribe", to_add) if to_add else False
             if to_add and sent:
                 self._subscribed.update(to_add)
+                self._pending_add = list(to_add)
                 canon = [config.to_canonical_symbol(s, self.market) for s in to_add]
                 await redis_client.clear_fallback(canon)
                 self._fallback.difference_update(canon)
@@ -381,6 +426,14 @@ class MarketConnection:
             if config.to_upstream_symbol(sym) in active_upstream:
                 del self._retained[sym]
             elif self._retained[sym] <= now:
+                del self._retained[sym]
+
+        cap = config.WS_MAX_RETAINED_PER_MARKET
+        if len(self._retained) > cap:
+            overflow = sorted(self._retained, key=lambda s: self._retained[s])[
+                : len(self._retained) - cap
+            ]
+            for sym in overflow:
                 del self._retained[sym]
 
         keep = active_upstream | {

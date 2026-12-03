@@ -43,6 +43,11 @@ endpoints.
 
 UAT: `https://ohlcv-api-uat-2r464mi4sq-nw.a.run.app`
 
+Production: `https://ohlcv-api-2r464mi4sq-nw.a.run.app`
+
+Both environments expose the same `/admin/ws/*` endpoints; only the base URL and
+the admin key differ. Use a separate admin key per environment.
+
 ---
 
 ## Endpoints

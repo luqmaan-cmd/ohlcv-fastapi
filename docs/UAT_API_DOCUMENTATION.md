@@ -70,7 +70,7 @@ even though `POST` is also served, because the two are separate handlers.
 
 ### Response envelopes
 
-Four envelope shapes are used, each stable within its group:
+Five envelope shapes are used, each stable within its group:
 
 | Shape | Used by |
 |---|---|
@@ -643,10 +643,17 @@ needed and one connection can mix exchanges and asset classes.
 | `.CC` | Crypto | `BTC-USD.CC`, `ETH-USD.CC` |
 | `.FOREX` | FX pairs | `EURUSD.FOREX`, `GBPUSD.FOREX` |
 
-Any exchange code in the [Coverage reference](#exchange-codes) works the same
-way: append it to the ticker. The `markets` object in the `subscribed` reply
-echoes which upstream market each symbol was routed to, so you can confirm it
-without guessing.
+**Coverage**
+
+The live socket carries four upstream feeds: US equities (`.US`), European
+venues (`.LSE`, `.PA`, `.AS`, `.DE`, `.F`, `.MI`, `.MC`, …), crypto (`.CC`) and
+FX (`.FOREX`). The `markets` object in the `subscribed` reply echoes which feed
+each symbol was routed to.
+
+Venues outside those feeds — for example Asian (`.T`, `.HK`, `.KS`), Australian
+(`.AU`) or Canadian (`.TO`) listings — are **not** carried on the live socket.
+Subscribing to them is accepted but returns no quotes. Use `GET /ohlcv/latest/`
+for their latest price instead, and reserve `/ws/` for the four feeds above.
 
 ```json
 {"action": "subscribe", "symbols": ["AAPL.US", "AZN.LSE", "BTC-USD.CC"]}
@@ -716,6 +723,7 @@ streams quotes and keeps its bid/ask spread.
 - Exceeding the message rate returns `{"type":"error","message":"rate limited"}` and drops that message.
 - A connection beyond the per-instance cap is closed immediately with `1013`.
 - The server sends `{"type":"ping"}` after 30 seconds without outbound data; reply with `{"action":"ping"}`. A connection idle in **both** directions for 90 seconds is closed with `1011`. Clients that only receive quotes are not expired.
+- A connection must show activity at least once every 60 seconds, or it will be closed. Activity is any message you send (a `{"action":"ping"}` is the cheapest) or a quote the server delivers. If you subscribe to liquid instruments that tick regularly you need do nothing; if your symbols may go quiet, send `{"action":"ping"}` every 30–45 seconds and the connection stays open indefinitely. When the socket closes the subscription ends and the upstream slot is released for reuse, so reconnecting resumes streaming.
 
 **Close codes**
 

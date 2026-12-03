@@ -46,7 +46,7 @@ REDIS_TLS = _bool_env("REDIS_TLS", False)
 REDIS_SSL_CA_CERT = os.getenv("REDIS_SSL_CA_CERT", "")
 
 EODHD_WS_URL = "wss://ws.eodhistoricaldata.com/ws/{market}"
-EODHD_WS_TOKEN = os.getenv("EODHD_API_TOKEN", "")
+EODHD_WS_TOKEN = os.getenv("EODHD_WS_TOKEN") or os.getenv("EODHD_API_TOKEN", "")
 EODHD_WS_MARKETS = tuple(
     m.strip()
     for m in os.getenv("EODHD_WS_MARKETS", "us,eu,crypto,forex").split(",")
@@ -55,6 +55,8 @@ EODHD_WS_MARKETS = tuple(
 
 MAX_UPSTREAM_SUBSCRIPTIONS = _int_env("MAX_UPSTREAM_SUBSCRIPTIONS", 550)
 RETENTION_SECONDS = _int_env("WS_RETENTION_SECONDS", 24 * 60 * 60)
+WS_MAX_RETAINED_PER_MARKET = _int_env("WS_MAX_RETAINED_PER_MARKET", 40)
+WS_DEFER_SECONDS = _int_env("WS_DEFER_SECONDS", 300)
 STALE_AFTER_SECONDS = _int_env("WS_STALE_SECONDS", 60)
 
 MAX_SYMBOLS_PER_CONNECTION = _int_env("MAX_SYMBOLS_PER_CONNECTION", 250)

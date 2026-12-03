@@ -193,12 +193,18 @@ async def touch_connections(mapping: dict[str, list[str]]) -> None:
         async with client.pipeline(transaction=False) as pipe:
             for client_id, connection_ids in mapping.items():
                 for connection_id in connection_ids:
+                    pipe.sadd(config.CONNECTIONS_SET_KEY, connection_id)
                     pipe.hset(
                         config.connection_key(connection_id, "metadata"),
                         "last_activity",
                         now,
                     )
+                    if client_id:
+                        pipe.sadd(
+                            config.client_key(client_id, "connections"), connection_id
+                        )
                 if client_id:
+                    pipe.sadd(config.CLIENTS_SET_KEY, client_id)
                     pipe.hset(
                         config.client_key(client_id, "metadata"), "last_activity", now
                     )
