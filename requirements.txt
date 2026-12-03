@@ -6,3 +6,5 @@ pydantic
 python-dotenv
 greenlet
 httpx
+redis
+websockets

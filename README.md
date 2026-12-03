@@ -130,6 +130,72 @@ Commodities live in their own table and are addressed without a suffix
 |--------|----------|-------------|
 | POST | `/sql/` | Execute a read-only `SELECT`/`WITH` query (guardrailed) |
 
+### Realtime
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| WS | `/ws/` | Stream bid/ask quotes for subscribed symbols |
+| GET | `/health` | Public health summary (always HTTP 200) |
+
+### WebSocket feed (`/ws/`)
+
+Authenticate with `?api_key=<key>` or the `x-api-key` header (invalid keys close
+with code `1008`). The market is inferred from the symbol suffix, so one
+connection can mix asset classes:
+
+| Suffix | Market | Example |
+|--------|--------|---------|
+| `.US` | `us` | `AAPL.US` |
+| other (e.g. `.LSE`) | `eu` | `AZN.LSE` |
+| `.CC` | `crypto` | `BTC-USD.CC` |
+| `.FOREX` | `forex` | `EURUSD.FOREX` |
+
+```jsonc
+// client -> server
+{"action": "subscribe", "symbols": ["AAPL.US", "EURUSD.FOREX"]}
+{"action": "unsubscribe", "symbols": ["AAPL.US"]}
+{"action": "ping"}
+
+// server -> client
+{"type": "subscribed", "symbols": ["AAPL.US"], "markets": {"AAPL.US": "us"}}
+{"type": "quotes", "data": [{"symbol": "AAPL.US", "market": "us", "bid": 350.95, "ask": 350.95, "close": 350.95, "timestamp": 1796209455901, "source": "ws"}]}
+{"type": "pong"}
+```
+
+Quotes are coalesced to the latest tick per symbol (slow consumers get the newest
+price, not a backlog). `us`, `eu` and `crypto` stream trades, which carry only a
+last price, so `bid == ask == close`; `forex` keeps its spread.
+Control messages are limited per connection; excess is answered with a
+`rate limited` error. Limits are configurable via environment variables.
+
+### Health (`/health`)
+
+Always returns HTTP 200 so liveness is never taken down by the feed worker.
+`status` is `ok`, `degraded` (a market is failed or its heartbeat is stale), or
+`down` (Redis unreachable or no fresh worker heartbeat). The body also reports
+per-market status, subscription utilisation against `MAX_UPSTREAM_SUBSCRIPTIONS`,
+and the current REST-fallback count.
+
+### Upstream retry semantics
+
+The worker owns one upstream EODHD connection per market. Reconnects use
+exponential backoff with jitter (`1s · 2^(n-1)`, capped at 30s). After
+`WS_RECONNECT_MAX_ATTEMPTS` consecutive failures (default 5) that market is marked
+`failed`, stops retrying, and requires an operator restart; other markets keep
+running. The attempt counter only resets once a connection has stayed healthy for
+`WS_HEALTHY_DWELL_SECONDS`, so a flapping link cannot cause a reconnect storm.
+Desired subscriptions are stored durably in Redis and reloaded after every
+reconnect, so a dropped Pub/Sub message self-heals.
+
+### WebSocket analytics (admin)
+
+`/admin/ws/*` endpoints expose subscription analytics aggregated across every
+instance. They use a dedicated `ADMIN_API_KEYS` credential, kept separate from
+customer keys; an empty `ADMIN_API_KEYS` makes them fail closed with `503`.
+
+See [docs/ADMIN_API_DOCUMENTATION.md](docs/ADMIN_API_DOCUMENTATION.md) for the
+full reference.
+
 Full request and response documentation:
 [docs/PROD_API_DOCUMENTATION.md](docs/PROD_API_DOCUMENTATION.md) for production,
 [docs/UAT_API_DOCUMENTATION.md](docs/UAT_API_DOCUMENTATION.md) for UAT.
@@ -157,18 +223,48 @@ against the same database before promoting to production.
 ```
 
 UAT uses the same per-instance sizing as production so results are comparable:
-`max-instances 20`, `concurrency 100`, `2Gi` memory / `4` CPU, and the same DB
+`max-instances 20`, `concurrency 550`, `--timeout 3600` (so long-lived WebSocket
+connections survive), `2Gi` memory / `4` CPU, and the same DB
 pool (`DB_POOL_SIZE=3`, `DB_MAX_OVERFLOW=2`). It uses the same region, VPC
 connector, and secrets, so it reaches the same database. Both services run the
 same image; promotion is `./deploy.sh` with the validated image.
 
-Unlike production, UAT runs `--min-instances 0`, so it scales to zero when idle
-and costs nothing between uses. The trade-off is a cold start on the first
-request after an idle period.
+UAT runs `--min-instances 1` so a warm instance is always available and
+established WebSocket connections are not reclaimed on scale-to-zero.
 
 UAT mounts `api-keys-uat` instead of `api-keys`, so the UAT key is isolated in its
 own secret and can be rotated without touching production keys. `API_KEY` is still
 shared with production, so a production key also authenticates on UAT.
+
+#### Verify the UAT realtime stack
+
+The worker runs as a Docker container on `ingestor-vm` (not Cloud Run), talking to
+Redis over loopback; deploy it with `./deploy-worker.sh`.
+
+```bash
+UAT=https://ohlcv-api-uat-2r464mi4sq-nw.a.run.app
+ADMIN_KEY=admin-...
+
+# 1. Public health: status ok, redis true, markets healthy
+curl -s "$UAT/health" | python3 -m json.tool
+
+# 2. Global analytics
+curl -s -H "X-API-Key: $ADMIN_KEY" "$UAT/admin/ws/overview" | python3 -m json.tool
+
+# 3. Capacity vs the 550-slot limit
+curl -s -H "X-API-Key: $ADMIN_KEY" "$UAT/admin/ws/capacity" | python3 -m json.tool
+
+# 4. Instruments currently on REST fallback
+curl -s -H "X-API-Key: $ADMIN_KEY" "$UAT/admin/ws/fallback" | python3 -m json.tool
+```
+
+Analytics only populate once a client connects to `/ws/` and sends `subscribe`.
+Check the worker container with:
+
+```bash
+gcloud compute ssh ingestor-vm --zone=europe-west2-a \
+  --command "docker logs --tail 50 ohlcv-ws-worker"
+```
 
 `/ust/` serves US Treasury rates on both services. The eight per-series routes
 (`/ust/bill/`, `/ust/yield/`, …) are gone; any other path that is not in
@@ -205,3 +301,32 @@ The application reads configuration from GCP Secret Manager. The following secre
 | API_KEY | Primary API key | Required |
 | API_KEYS | Additional API keys, comma-separated `key[:label]` | (none) |
 | EODHD_API_TOKEN | EODHD API token for real-time OHLCV endpoints | Required |
+
+#### Realtime / websocket variables
+
+All limits are environment-configurable; see `.env.example` for a copy-pasteable set.
+
+| Variable | Description | Default |
+|----------|-------------|---------|
+| REDIS_HOST | Redis host for quotes, interest and health | localhost |
+| REDIS_PORT | Redis port | 6379 |
+| REDIS_PASSWORD | Redis password | (none) |
+| EODHD_WS_MARKETS | Upstream markets to connect | us,eu,crypto,forex |
+| MAX_UPSTREAM_SUBSCRIPTIONS | Global cap on upstream instrument subscriptions | 550 |
+| MAX_SYMBOLS_PER_CONNECTION | Max symbols a single downstream socket may hold | 250 |
+| MAX_WS_CONNECTIONS_PER_INSTANCE | Max concurrent downstream sockets per API instance | 500 |
+| MAX_CONTROL_MESSAGES_PER_SECOND | Max control messages/sec per connection | 10 |
+| WS_RECONNECT_MAX_ATTEMPTS | Upstream failures before a market is marked failed | 5 |
+| WS_HEALTHY_DWELL_SECONDS | Healthy time before the retry counter resets | 60 |
+| WS_HEARTBEAT_SECONDS | Worker heartbeat cadence | 10 |
+| WS_SEND_TIMEOUT_SECONDS | Downstream send timeout before a client is dropped | 10 |
+| WS_CACHE_MAX_SYMBOLS | Max cached quotes retained | 2000 |
+| WS_RETENTION_SECONDS | Retention window for upstream subscriptions | 86400 |
+| WS_STALE_SECONDS | Age after which a cached quote is considered stale | 60 |
+| WS_INSTANCE_LEASE_SECONDS | API instance interest lease TTL | 60 |
+| WS_REPUBLISH_SECONDS | Durable-interest re-publish interval | 15 |
+| WS_CACHE_SWEEP_SECONDS | Cache/fallback prune interval | 60 |
+| REDIS_TLS | Use TLS when connecting to Redis | false |
+| REDIS_SSL_CA_CERT | Optional CA bundle path for Redis TLS | (system) |
+| WORKER_HEALTH_PORT | Worker HTTP health probe port | $PORT, else 8080 |
+| WORKER_HEALTH_HOST | Worker health probe bind address | 0.0.0.0 |

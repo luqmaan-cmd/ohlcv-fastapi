@@ -1028,6 +1028,11 @@ class RealTimeOhlcvItem(BaseModel):
     close: Optional[Decimal] = None
     adjusted_close: Optional[Decimal] = None
     volume: Optional[int] = None
+    bid: Optional[Decimal] = None
+    ask: Optional[Decimal] = None
+    bid_size: Optional[Decimal] = None
+    ask_size: Optional[Decimal] = None
+    source: Optional[str] = None
 
 
 class RealTimeOhlcvResponse(BaseModel):

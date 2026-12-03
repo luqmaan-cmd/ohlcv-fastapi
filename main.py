@@ -1,4 +1,4 @@
-from fastapi import FastAPI, Depends, HTTPException, Query, Security
+from fastapi import FastAPI, Depends, HTTPException, Query, Security, WebSocket, WebSocketDisconnect
 from fastapi.security import APIKeyHeader, APIKeyQuery
 from fastapi.middleware.gzip import GZipMiddleware
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -20,6 +20,10 @@ import logging
 import httpx
 
 from database import get_db, engine as async_engine
+from realtime import redis_client as realtime_cache
+from realtime import config as realtime_config
+from realtime import analytics as realtime_analytics
+from realtime.hub import hub as realtime_hub
 from models import (
     Asset, Ticker, CommodityEOD, OhlcvUnified
 )
@@ -33,6 +37,7 @@ from schemas import (
 
 API_KEY = os.getenv("API_KEY", "ohlcv-api-key-2024-secure")
 API_KEYS = os.getenv("API_KEYS", "")
+ADMIN_API_KEYS = os.getenv("ADMIN_API_KEYS", "")
 EODHD_API_TOKEN = os.getenv("EODHD_API_TOKEN", "")
 EODHD_BASE_URL = "https://eodhd.com/api/real-time"
 EODHD_TIMEOUT_S = 15
@@ -81,6 +86,8 @@ def _match_api_key(candidate: Optional[str], key_set: tuple[tuple[str, str], ...
 
 
 _API_KEY_SET = _build_key_set(API_KEY, API_KEYS)
+_ADMIN_KEY_SET = _build_key_set(None, ADMIN_API_KEYS)
+_API_KEY_BY_LABEL = {label: key for label, key in _API_KEY_SET}
 
 api_key_query = APIKeyQuery(name="api_key", auto_error=False)
 api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
@@ -94,6 +101,19 @@ async def verify_api_key(
     if label is None:
         raise HTTPException(status_code=401, detail="Invalid or missing API key")
     logger.info("api_key_label=%s", label)
+    return label
+
+
+async def verify_admin_key(
+    api_key: Optional[str] = Security(api_key_query),
+    header_key: Optional[str] = Security(api_key_header),
+):
+    if not _ADMIN_KEY_SET:
+        raise HTTPException(status_code=503, detail="Admin API keys are not configured")
+    label = _match_api_key(header_key, _ADMIN_KEY_SET) or _match_api_key(api_key, _ADMIN_KEY_SET)
+    if label is None:
+        raise HTTPException(status_code=401, detail="Invalid or missing admin key")
+    logger.info("admin_api_key_label=%s", label)
     return label
 
 logger = logging.getLogger("ohlcv-api")
@@ -229,6 +249,72 @@ async def fetch_eodhd_realtime_batch(
     return items
 
 
+def _cached_quote_item(payload: dict, ticker: str, exchange: str) -> RealTimeOhlcvItem:
+    """Build a realtime item from a quote cached by the websocket worker."""
+    ts = payload.get("timestamp")
+    dt = None
+    if isinstance(ts, (int, float)):
+        dt = datetime.utcfromtimestamp(ts / 1000)
+
+    def _dec(key):
+        val = payload.get(key)
+        return Decimal(str(val)) if val is not None else None
+
+    return RealTimeOhlcvItem(
+        ticker=ticker,
+        exchange=exchange,
+        timestamp=int(ts) if isinstance(ts, (int, float)) else None,
+        datetime=dt,
+        open=_dec("open"),
+        high=_dec("high"),
+        low=_dec("low"),
+        close=_dec("close"),
+        adjusted_close=_dec("adjusted_close"),
+        volume=payload.get("volume"),
+        bid=_dec("bid"),
+        ask=_dec("ask"),
+        bid_size=_dec("bid_size"),
+        ask_size=_dec("ask_size"),
+        source=payload.get("source", "ws"),
+    )
+
+
+async def fetch_realtime_items(
+    ticker_exchange_pairs: list[tuple[str, str]],
+) -> list[RealTimeOhlcvItem]:
+    """Serve quotes from the Redis cache, falling back to REST where there is no
+    live upstream subscription (unsupported symbol, or all upstream slots used)."""
+    symbols = [f"{t}.{e}".upper() for t, e in ticker_exchange_pairs]
+    if not symbols:
+        return []
+
+    await realtime_cache.publish_want(symbols)
+    cached = await realtime_cache.read_quotes(symbols)
+
+    cold = [sym for sym in symbols if sym not in cached]
+    rest: dict[str, dict] = {}
+    if cold:
+        rest = await fetch_eodhd_realtime_multi(cold)
+        cached.update(
+            await realtime_cache.read_quotes([s for s in cold if s in rest])
+        )
+
+    on_fallback = await realtime_cache.read_fallback(symbols)
+
+    items: list[RealTimeOhlcvItem] = []
+    for (ticker, exchange), symbol in zip(ticker_exchange_pairs, symbols):
+        if symbol in cached:
+            items.append(_cached_quote_item(cached[symbol], ticker, exchange))
+            continue
+        item = parse_eodhd_response(rest.get(symbol, {}), ticker, exchange)
+        if symbol in rest:
+            item.source = "rest"
+        elif symbol in on_fallback:
+            item.source = "fallback"
+        items.append(item)
+    return items
+
+
 MAX_STARTUP_RETRIES = 5
 STARTUP_RETRY_DELAY_S = 3
 
@@ -334,13 +420,30 @@ async def _ensure_tickers_table():
                 raise
 
 
+async def _bootstrap_tickers_table():
+    try:
+        await _ensure_tickers_table()
+    except Exception as exc:
+        logger.error("Background tickers bootstrap failed: %s", exc)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Startup: ensure tickers table, triggers, and backfill
-    await _ensure_tickers_table()
-    yield
-    # Shutdown: dispose of the DB engine pool
-    await async_engine.dispose()
+    # Startup: bind the port immediately, run table setup in the background
+    startup_task = asyncio.create_task(_bootstrap_tickers_table())
+    try:
+        yield
+    finally:
+        # Shutdown: stop the downstream hub, release Redis, then dispose the DB pool
+        if not startup_task.done():
+            startup_task.cancel()
+            try:
+                await startup_task
+            except asyncio.CancelledError:
+                pass
+        await realtime_hub.close()
+        await realtime_cache.close_client()
+        await async_engine.dispose()
 
 
 app = FastAPI(title="OHLCV Data API", version="1.0.0", lifespan=lifespan)
@@ -420,7 +523,7 @@ async def get_ohlcv_data(
                 status_code=400,
                 detail="realtime=true requires ticker or tickers",
             )
-        quotes = await fetch_eodhd_realtime_batch(ticker_exchange_pairs)
+        quotes = await fetch_realtime_items(ticker_exchange_pairs)
         items = [
             UnifiedOhlcvResponse(
                 ticker=q.ticker,
@@ -577,11 +680,7 @@ async def get_realtime_latest_ohlcv(
             detail=f"No asset found with tickers: {', '.join(missing)}",
         )
 
-    quotes = await fetch_eodhd_realtime_multi([f"{t}.{e}" for t, e in resolvable])
-    items = [
-        parse_eodhd_response(quotes.get(f"{t}.{e}".upper(), {}), t, e)
-        for t, e in resolvable
-    ]
+    items = await fetch_realtime_items(resolvable)
 
     return RealTimeOhlcvResponse(data=items, count=len(items), missing=missing)
 
@@ -1238,3 +1337,205 @@ async def execute_sql(
         row_count=len(row_dicts),
         truncated=truncated
     )
+
+
+@app.websocket("/ws/")
+async def realtime_feed(websocket: WebSocket):
+    """Stream bid/ask quotes for subscribed symbols.
+
+    Authenticate with `?api_key=...` or the `x-api-key` header. Subscribe with
+    `{"action": "subscribe", "symbols": ["AAPL.US", "EURUSD.FOREX"]}`; the market
+    (us/eu/fx/crypto) is inferred from the symbol suffix and echoed back per symbol.
+    """
+    query_key = websocket.query_params.get("api_key")
+    header_key = websocket.headers.get("x-api-key")
+    label = _match_api_key(header_key, _API_KEY_SET) or _match_api_key(
+        query_key, _API_KEY_SET
+    )
+    if label is None:
+        await websocket.close(code=1008, reason="Invalid or missing API key")
+        return
+
+    raw_key = _API_KEY_BY_LABEL.get(label, "")
+    client_id = realtime_analytics.client_id_for_key(raw_key) if raw_key else label
+    logger.info("ws_api_key_label=%s", label)
+    await realtime_hub.handle(websocket, client_id=client_id, label=label)
+
+
+@app.get("/health")
+async def health():
+    """Public health summary. Always returns 200 so liveness stays up.
+
+    Reports `down` when Redis is unreachable or no worker heartbeat is fresh,
+    `degraded` when any market is failed or stale, else `ok`.
+    """
+    redis_ok = await realtime_cache.ping()
+    markets_raw = await realtime_cache.read_health() if redis_ok else {}
+    fallback_count = await realtime_cache.count_fallback() if redis_ok else 0
+
+    now = time.time()
+    stale_after = realtime_config.WS_HEARTBEAT_SECONDS * 3
+    markets: dict = {}
+    ages: list[float] = []
+    used = 0
+    any_stale = False
+    any_failed = False
+    fresh_markets = 0
+
+    for market, info in markets_raw.items():
+        raw_updated = info.get("updated_at")
+        updated: Optional[float] = None
+        if raw_updated is not None and raw_updated != "":
+            try:
+                updated = float(raw_updated)
+            except (TypeError, ValueError):
+                updated = None
+        age = now - updated if updated is not None else None
+        stale = age is None or age > stale_after
+        market_status = info.get("status", "unknown")
+        try:
+            used += int(info.get("subscriptions") or 0)
+        except (TypeError, ValueError):
+            pass
+        if age is not None:
+            ages.append(age)
+        if not stale:
+            fresh_markets += 1
+        else:
+            any_stale = True
+        if market_status == "failed":
+            any_failed = True
+        markets[market] = {
+            "status": market_status,
+            "failures": info.get("failures"),
+            "subscriptions": info.get("subscriptions"),
+            "last_error": info.get("last_error"),
+            "last_tick_at": info.get("last_tick_at"),
+            "age_s": round(age, 1) if age is not None else None,
+            "stale": stale,
+        }
+
+    if not redis_ok or not markets_raw or fresh_markets == 0:
+        overall = "down"
+    elif any_stale or any_failed:
+        overall = "degraded"
+    else:
+        overall = "ok"
+
+    worker_age = min(ages) if ages else None
+    limit = realtime_config.MAX_UPSTREAM_SUBSCRIPTIONS
+    return {
+        "status": overall,
+        "redis": redis_ok,
+        "worker": {
+            "age_s": round(worker_age, 1) if worker_age is not None else None,
+            "stale": fresh_markets == 0,
+            "markets": markets,
+        },
+        "subscriptions": {
+            "used": used,
+            "limit": limit,
+            "utilization": round(used / limit, 3) if limit else 0.0,
+        },
+        "fallback": fallback_count,
+    }
+
+
+# ── WebSocket subscription analytics (admin) ────────────────────────────────
+
+def _paginate(rows: list, limit: int, offset: int) -> dict:
+    total = len(rows)
+    window = rows[offset: offset + limit]
+    return {"data": window, "count": len(window), "total": total, "limit": limit, "offset": offset}
+
+
+@app.get("/admin/ws/overview")
+async def admin_ws_overview(_: str = Depends(verify_admin_key)):
+    """Global connection, subscription and capacity statistics across instances."""
+    return await realtime_analytics.overview()
+
+
+@app.get("/admin/ws/clients")
+async def admin_ws_clients(
+    limit: int = Query(100, ge=1, le=1000),
+    offset: int = Query(0, ge=0),
+    _: str = Depends(verify_admin_key),
+):
+    """Active clients with connection counts and unique instrument totals."""
+    return _paginate(await realtime_analytics.list_clients(), limit, offset)
+
+
+@app.get("/admin/ws/clients/{client_id}")
+async def admin_ws_client(client_id: str, _: str = Depends(verify_admin_key)):
+    """One client's connections and per-instrument reference counts."""
+    return await realtime_analytics.get_client(client_id)
+
+
+@app.get("/admin/ws/connections")
+async def admin_ws_connections(
+    limit: int = Query(100, ge=1, le=1000),
+    offset: int = Query(0, ge=0),
+    client_id: Optional[str] = None,
+    instance_id: Optional[str] = None,
+    _: str = Depends(verify_admin_key),
+):
+    """Active downstream connections, filterable by client or instance."""
+    rows = await realtime_analytics.list_connections()
+    if client_id:
+        rows = [r for r in rows if r.get("client_id") == client_id]
+    if instance_id:
+        rows = [r for r in rows if r.get("instance_id") == instance_id]
+    return _paginate(rows, limit, offset)
+
+
+@app.get("/admin/ws/instruments")
+async def admin_ws_instruments(
+    limit: int = Query(100, ge=1, le=1000),
+    offset: int = Query(0, ge=0),
+    sort: str = Query("references", pattern="^(references|symbol)$"),
+    order: str = Query("desc", pattern="^(asc|desc)$"),
+    state: Optional[str] = None,
+    _: str = Depends(verify_admin_key),
+):
+    """Subscribed instruments with reference counts and upstream state."""
+    rows = await realtime_analytics.list_instruments()
+    if state:
+        rows = [r for r in rows if str(r.get("state", "")).upper() == state.upper()]
+    rows.sort(
+        key=lambda r: r.get("references", 0) if sort == "references" else r.get("symbol", ""),
+        reverse=(order == "desc"),
+    )
+    return _paginate(rows, limit, offset)
+
+
+@app.get("/admin/ws/instruments/{instrument_id}")
+async def admin_ws_instrument(instrument_id: str, _: str = Depends(verify_admin_key)):
+    """One instrument's unique clients, reference count, state and removal deadline."""
+    return await realtime_analytics.get_instrument(instrument_id.upper())
+
+
+@app.get("/admin/ws/capacity")
+async def admin_ws_capacity(_: str = Depends(verify_admin_key)):
+    """Upstream slot breakdown against MAX_UPSTREAM_SUBSCRIPTIONS."""
+    return await realtime_analytics.capacity()
+
+
+@app.get("/admin/ws/fallback")
+async def admin_ws_fallback(_: str = Depends(verify_admin_key)):
+    """Instruments currently served by the REST fallback path, by promotion priority."""
+    rows = await realtime_analytics.fallback_instruments()
+    return {"data": rows, "count": len(rows)}
+
+
+@app.get("/admin/ws/pending-removal")
+async def admin_ws_pending_removal(_: str = Depends(verify_admin_key)):
+    """Instruments retained or awaiting upstream removal, soonest deadline first."""
+    rows = await realtime_analytics.pending_removal()
+    return {"data": rows, "count": len(rows)}
+
+
+@app.get("/admin/ws/instances")
+async def admin_ws_instances(_: str = Depends(verify_admin_key)):
+    """Latest upstream worker heartbeat per market (instance health)."""
+    rows = await realtime_analytics.instances()
+    return {"data": rows, "count": len(rows)}

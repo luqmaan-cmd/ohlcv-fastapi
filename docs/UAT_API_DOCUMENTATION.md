@@ -49,7 +49,7 @@ The exchange and market codes are listed in [Coverage reference](#coverage-refer
 
 ### Endpoints
 
-Retrieval is `GET` except where a write is supported:
+Retrieval is `GET`, except where a write or a WebSocket is supported:
 
 | Path | Methods | Notes |
 |---|---|---|
@@ -61,6 +61,8 @@ Retrieval is `GET` except where a write is supported:
 | `/commodity/symbols/` | `GET` | Symbol reference |
 | `/ust/` | `GET` | Treasury rates |
 | `/sql/` | `POST` | `SELECT` / `WITH` only, whitelisted tables, 5,000-row cap |
+| `/ws/` | `WS` | Live price stream (bid/ask for FX) |
+| `/health` | `GET` | Public health summary (no API key) |
 
 No path supports `PUT` or `DELETE`. An unsupported method returns `405` with
 the permitted methods in the `Allow` header — `/ohlcv/` reports `Allow: GET`
@@ -76,6 +78,7 @@ Four envelope shapes are used, each stable within its group:
 | `{data, count, missing}` | `/ohlcv/latest/`, `/commodity/latest/` |
 | `{data, count}` | `/commodity/symbols/` |
 | `{columns, rows, row_count, truncated}` | `/sql/` |
+| `{type, ...}` | `/ws/` frames |
 
 | Endpoint | Method | Purpose |
 |---|---|---|
@@ -596,6 +599,169 @@ curl -H "X-API-Key: YOUR-API-KEY" \
 ```
 
 This endpoint replaces the eight per-series Treasury routes, which are retired.
+
+---
+
+### Real-time WebSocket feed
+
+`WS /ws/` streams live prices. It is a persistent connection: you subscribe
+once, then receive updates as trades and quotes arrive. Equities and crypto
+stream trades (last price); FX streams quotes and includes a bid/ask spread.
+Prices are coalesced, so each frame carries the latest tick per symbol rather
+than a backlog.
+
+**Connection**
+
+```
+wss://ohlcv-api-uat-2r464mi4sq-nw.a.run.app/ws/?api_key=YOUR-API-KEY
+```
+
+**Parameters**
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `api_key` | string | yes* | API key, as a query parameter |
+| `X-API-Key` | header | yes* | API key as a header (preferred) |
+
+\* Supply one or the other. A missing or unknown key closes the socket with
+code `1008` before any message is exchanged. The analytics `client_id` is
+derived from the key, so one key is one client however many connections it
+opens.
+
+**Market routing**
+
+There is one endpoint and one method for every exchange. You always connect to
+the same `wss://…/ws/` URL and send the same `subscribe` message; the only thing
+that changes is the `TICKER.EXCHANGE` symbol you ask for. The server infers the
+market from the suffix and routes it upstream, so no per-exchange URL or flag is
+needed and one connection can mix exchanges and asset classes.
+
+| Suffix | Routed to | Example |
+|---|---|---|
+| `.US` | US equities | `AAPL.US`, `MSFT.US` |
+| `.LSE`, `.PA`, `.AS`, `.DE`, `.F`, `.MI`, `.MC`, … | European venues | `AZN.LSE`, `AIR.PA` |
+| `.CC` | Crypto | `BTC-USD.CC`, `ETH-USD.CC` |
+| `.FOREX` | FX pairs | `EURUSD.FOREX`, `GBPUSD.FOREX` |
+
+Any exchange code in the [Coverage reference](#exchange-codes) works the same
+way: append it to the ticker. The `markets` object in the `subscribed` reply
+echoes which upstream market each symbol was routed to, so you can confirm it
+without guessing.
+
+```json
+{"action": "subscribe", "symbols": ["AAPL.US", "AZN.LSE", "BTC-USD.CC"]}
+{"type": "subscribed", "symbols": ["AAPL.US", "AZN.LSE", "BTC-USD.CC"],
+ "markets": {"AAPL.US": "us", "AZN.LSE": "eu", "BTC-USD.CC": "crypto"}}
+```
+
+**Client → server**
+
+| Field | Type | Description |
+|---|---|---|
+| `action` | string | `subscribe`, `unsubscribe` or `ping` |
+| `symbols` | string \| string[] | Comma-separated string or array |
+
+`symbol` is accepted as a single-symbol alias for `symbols`.
+
+```json
+{"action": "subscribe", "symbols": ["AAPL.US", "EURUSD.FOREX"]}
+```
+
+**Server → client**
+
+| `type` | Payload | Meaning |
+|---|---|---|
+| `subscribed` | `symbols`, `markets` | Confirms added symbols and their market |
+| `unsubscribed` | `symbols` | Confirms removed symbols |
+| `quotes` | `data` | Batched price updates |
+| `pong` | — | Reply to `ping` |
+| `error` | `message` | Message rejected; connection stays open |
+
+```json
+{"type": "subscribed", "symbols": ["AAPL.US"], "markets": {"AAPL.US": "us"}}
+{"type": "quotes", "data": [{"symbol": "AAPL.US", "market": "us",
+  "timestamp": 1796209455901, "bid": 350.95, "ask": 350.95,
+  "bid_size": null, "ask_size": null, "close": 350.95, "open": null,
+  "high": null, "low": null, "volume": 20, "adjusted_close": null,
+  "source": "ws"}]}
+```
+
+**Quote fields**
+
+| Field | Type | Description |
+|---|---|---|
+| `symbol` | string | Canonical `TICKER.EXCHANGE` |
+| `market` | string | `us`, `eu`, `crypto` or `forex` |
+| `timestamp` | int | Epoch milliseconds of the tick |
+| `bid` / `ask` | number | Best bid / best ask; mirrored to the traded price on trade-only streams |
+| `bid_size` / `ask_size` | number | Size at the bid / ask; `null` on trade-only streams |
+| `close` | number | Last traded price |
+| `open`, `high`, `low`, `volume` | number | Populated when the upstream frame carries them |
+| `adjusted_close` | number | Always `null` on the live feed |
+| `source` | string | `ws` for a streamed tick |
+
+`us`, `eu` and `crypto` stream trades, which carry only a last price, so `bid`,
+`ask` and `close` are identical and `bid_size`/`ask_size` are `null`. `forex`
+streams quotes and keeps its bid/ask spread.
+
+**Limits**
+
+| Limit | Default | Env var |
+|---|---|---|
+| Symbols per connection | 250 | `MAX_SYMBOLS_PER_CONNECTION` |
+| Connections per instance | 500 | `MAX_WS_CONNECTIONS_PER_INSTANCE` |
+| Control messages per second | 10 | `MAX_CONTROL_MESSAGES_PER_SECOND` |
+
+- Exceeding the symbol cap returns an `error` and keeps the symbols you already hold.
+- Exceeding the message rate returns `{"type":"error","message":"rate limited"}` and drops that message.
+- A connection beyond the per-instance cap is closed immediately with `1013`.
+- The server sends `{"type":"ping"}` after 30 seconds without outbound data; reply with `{"action":"ping"}`. A connection idle in **both** directions for 90 seconds is closed with `1011`. Clients that only receive quotes are not expired.
+
+**Close codes**
+
+| Code | Meaning |
+|---|---|
+| `1008` | Invalid or missing API key |
+| `1011` | Send timed out, or the connection was idle |
+| `1013` | Per-instance connection limit reached |
+
+---
+
+### Health
+
+`GET /health` is public — no API key — and always returns `200`, so it can back
+a liveness probe. It reports whether the feed is working, not merely whether the
+API process is up. A `degraded`/`down` body still comes back as `200`.
+
+```bash
+curl -s "https://ohlcv-api-uat-2r464mi4sq-nw.a.run.app/health"
+```
+
+```json
+{
+  "status": "ok",
+  "redis": true,
+  "worker": {
+    "age_s": 2.4,
+    "stale": false,
+    "markets": {
+      "us": {"status": "healthy", "failures": 0, "subscriptions": 12,
+                   "last_error": null, "last_tick_at": 1796211147.0,
+                   "age_s": 2.4, "stale": false}
+    }
+  },
+  "subscriptions": {"used": 12, "limit": 550, "utilization": 0.022},
+  "fallback": 0
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `status` | `ok`, `degraded` (a market failed or a heartbeat is stale) or `down` (Redis unreachable, or no fresh worker heartbeat) |
+| `redis` | Whether Redis answered a ping |
+| `worker.markets` | Per-market upstream state, failure count and subscription count |
+| `subscriptions` | Occupied slots against `MAX_UPSTREAM_SUBSCRIPTIONS` |
+| `fallback` | Instruments currently served by the REST fallback path |
 
 ---
 
